@@ -20,8 +20,9 @@ use paths::{safe_name, safe_rel_dir};
 use segmented::{Ctx, FreshUrls, SegError};
 
 /// Lưu vào nhiều account để cộng dồn băng thông (PikPak giới hạn ~11 MB/s mỗi account)
-const STRIPE_MIN_SIZE: u64 = 300 * 1024 * 1024;
-const MAX_STRIPE_ACCOUNTS: usize = 3;
+const STRIPE_MIN_SIZE: u64 = 200 * 1024 * 1024;
+/// Mỗi account cộng thêm ~11 MB/s cho file lớn; giới hạn để không chiếm hết dung lượng cloud
+const MAX_STRIPE_ACCOUNTS: usize = 8;
 const AUTO_CONN: [(u64, usize); 4] = [
     (2 * 1024 * 1024 * 1024, 32),
     (1024 * 1024 * 1024, 24),
@@ -184,6 +185,9 @@ pub struct Downloader {
     full_accounts: Mutex<HashSet<usize>>,
     active_cloud_ids: Mutex<HashSet<String>>,
     gc_done: tokio::sync::Mutex<bool>,
+    /// Số file được tải cùng lúc. Nơi gọi cho chạy thêm 1 file để file đó chép lên cloud
+    /// và lấy link sẵn trong lúc chờ, hết khoảng trống giữa hai file.
+    dl_slots: tokio::sync::Semaphore,
 }
 
 impl Downloader {
@@ -198,6 +202,23 @@ impl Downloader {
             full_accounts: Default::default(),
             active_cloud_ids: Default::default(),
             gc_done: tokio::sync::Mutex::new(false),
+            dl_slots: tokio::sync::Semaphore::new(config::get().max_workers.max(1) as usize),
+        }
+    }
+
+    /// Chờ tới lượt tải (file đã chuẩn bị xong link). None nếu bị hủy trong lúc chờ.
+    async fn wait_slot(&self, thread_id: u32) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        if let Ok(p) = self.dl_slots.try_acquire() {
+            return Some(p);
+        }
+        self.update(thread_id, |p| p.status = "Ready".into());
+        loop {
+            if self.cancelled() {
+                return None;
+            }
+            if let Ok(Ok(p)) = tokio::time::timeout(Duration::from_millis(300), self.dl_slots.acquire()).await {
+                return Some(p);
+            }
         }
     }
 
@@ -535,6 +556,11 @@ impl Downloader {
                     cancel_cleanup();
                     return false;
                 }
+                let Some(_slot) = self.wait_slot(thread_id).await else {
+                    was_cancelled = true;
+                    cancel_cleanup();
+                    return false;
+                };
                 let num_conn = resolve_conn(total);
                 set_status(&format!("DL x{num_conn}conn"));
                 log::info!("[{name}] Tải bằng {} account × {num_conn} luồng.", urls.len());
@@ -610,6 +636,10 @@ impl Downloader {
             });
             return true;
         }
+        let Some(_slot) = self.wait_slot(thread_id).await else {
+            cancel_cleanup();
+            return false;
+        };
         // Không hỏi trước bằng HEAD: server không hỗ trợ Range sẽ bị phát hiện ngay ở
         // phản hồi đầu tiên và chuyển sang tải 1 luồng
         if total > 1024 * 1024 {

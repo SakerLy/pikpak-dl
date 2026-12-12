@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,10 @@ const START_CHUNK: u64 = 4 * 1024 * 1024;
 const BASE_503_DELAY: f64 = 3.0;
 const MAX_503_DELAY: f64 = 30.0;
 const MAX_RETRY: u32 = 6;
+/// Đoạn đang tải còn ít hơn mức này thì không chia đôi cho luồng rảnh nữa
+const MIN_STEAL: u64 = 2 * MIN_CHUNK;
+/// Chu kỳ tự chỉnh số luồng (số nhịp 500ms)
+const TUNE_TICKS: u32 = 6;
 
 #[derive(Debug)]
 pub enum SegError {
@@ -158,6 +162,8 @@ fn write_checkpoint(ckpt: &Path, total: u64, ranges: &[[u64; 2]]) {
 
 struct Work {
     pending: Vec<[u64; 2]>,
+    /// Điểm bắt đầu đoạn mỗi luồng đang tải (None = rảnh); điểm cuối nằm ở `seg_end`
+    running: Vec<Option<u64>>,
     completed: Vec<[u64; 2]>,
     active: usize,
     fail_streak: usize,
@@ -172,6 +178,12 @@ struct Shared {
     urls: Mutex<Vec<Option<String>>>,
     work: Mutex<Work>,
     seg_progress: Vec<AtomicU64>,
+    /// Điểm cuối đoạn của mỗi luồng; luồng rảnh có thể thu nhỏ nó để lấy nửa sau
+    seg_end: Vec<AtomicU64>,
+    /// Số luồng được phép chạy (tự chỉnh theo tốc độ)
+    allowed: AtomicUsize,
+    /// Số lần server báo bận (503/429), để giảm luồng khi bị chặn
+    busy_hits: AtomicU64,
     base_done: AtomicU64,
     max_fail_streak: usize,
     fresh: FreshUrls,
@@ -184,10 +196,12 @@ impl Shared {
     }
 
     /// Tải đoạn [start, end] ghi thẳng vào file. Ok(true) khi đủ byte.
-    async fn fetch_segment(&self, mut url: String, wid: usize, start: u64, end: u64, tag: &str) -> Result<bool, SegError> {
-        let range = format!("bytes={start}-{end}");
-        let stop = end + 1;
+    async fn fetch_segment(&self, mut url: String, wid: usize, start: u64, tag: &str) -> Result<bool, SegError> {
+        // Điểm cuối có thể bị luồng rảnh thu nhỏ trong lúc tải: luôn đọc lại `seg_end`
+        let stop = || self.seg_end[wid].load(Ordering::SeqCst) + 1;
         for attempt in 0..MAX_RETRY {
+            let range = format!("bytes={start}-{}", stop() - 1);
+            let end = stop() - 1;
             if self.ctx.cancelled() {
                 return Ok(false);
             }
@@ -211,6 +225,7 @@ impl Shared {
                     .map_err(|e| Attempt::Fail(crate::net::error_chain(&e)))?;
                 let status = r.status().as_u16();
                 if status == 503 || status == 429 {
+                    self.busy_hits.fetch_add(1, Ordering::Relaxed);
                     log::debug!("{tag}HTTP {status}, chờ rồi thử lại (lần {})", attempt + 1);
                     sleep_s(jitter(BASE_503_DELAY * 2f64.powi(attempt as i32)).min(MAX_503_DELAY)).await;
                     return Err(Attempt::Retry);
@@ -231,7 +246,7 @@ impl Shared {
                     if self.ctx.cancelled() {
                         return Ok(());
                     }
-                    let take = (chunk.len() as u64).min(stop - offset) as usize;
+                    let take = (chunk.len() as u64).min(stop().saturating_sub(offset)) as usize;
                     if let Err(e) = write_at(&self.file, &chunk[..take], offset) {
                         if is_disk_full(&e) {
                             self.ctx.cancel.store(true, Ordering::SeqCst);
@@ -244,7 +259,7 @@ impl Shared {
                     offset += take as u64;
                     got += take as u64;
                     self.seg_progress[wid].store(got, Ordering::Relaxed);
-                    if offset >= stop {
+                    if offset >= stop() {
                         break;
                     }
                 }
@@ -253,10 +268,10 @@ impl Shared {
             .await;
             match res {
                 Ok(()) if self.ctx.cancelled() => return Ok(false),
-                Ok(()) if offset >= stop => return Ok(true),
+                Ok(()) if offset >= stop() => return Ok(true),
                 Ok(()) => {
                     // Kết nối đóng sớm: đoạn chưa đủ byte, không được đánh dấu là xong
-                    log::debug!("{tag}Range {start}-{end} thiếu {} byte, thử lại (lần {})", stop - offset, attempt + 1);
+                    log::debug!("{tag}Range {start}-{end} thiếu {} byte, thử lại (lần {})", stop().saturating_sub(offset), attempt + 1);
                     sleep_s(jitter(1.0)).await;
                 }
                 Err(Attempt::Fatal(e)) => return Err(e),
@@ -271,55 +286,97 @@ impl Shared {
         Ok(false)
     }
 
-    fn requeue(&self, wid: usize, seg: [u64; 2]) {
+    /// Đoạn hiện tại của luồng `wid` (điểm cuối có thể đã bị thu nhỏ).
+    fn current(&self, wid: usize, start: u64) -> [u64; 2] {
+        [start, self.seg_end[wid].load(Ordering::SeqCst)]
+    }
+
+    fn requeue(&self, wid: usize, start: u64) {
         let mut w = self.work.lock().unwrap();
+        let seg = self.current(wid, start);
+        w.running[wid] = None;
         w.active -= 1;
         self.seg_progress[wid].store(0, Ordering::Relaxed);
         w.pending.push(seg);
         w.pending.sort_by_key(|x| x[0]);
     }
 
-    /// Lấy đoạn kế tiếp; None khi hết việc hoặc phải dừng.
-    async fn next_job(&self, chunk: u64) -> Option<[u64; 2]> {
+    /// Lấy đoạn kế tiếp; None khi hết việc hoặc phải dừng. Hết đoạn chờ thì chia đôi
+    /// đoạn còn nhiều nhất của luồng khác, để cuối file không chỉ còn 1 luồng chạy.
+    async fn next_job(&self, wid: usize, chunk: u64) -> Option<u64> {
         loop {
             {
                 let mut w = self.work.lock().unwrap();
                 if self.ctx.cancelled() || w.aborted {
                     return None;
                 }
-                if !w.pending.is_empty() {
+                let idle = wid >= self.allowed.load(Ordering::Relaxed);
+                if !idle && !w.pending.is_empty() {
                     let [gs, ge] = w.pending.remove(0);
                     let ce = (gs + chunk - 1).min(ge);
                     if ce < ge {
                         w.pending.insert(0, [ce + 1, ge]);
                     }
-                    w.active += 1;
-                    return Some([gs, ce]);
+                    return Some(self.take(&mut w, wid, [gs, ce]));
                 }
-                if w.active == 0 {
+                if !idle {
+                    if let Some(seg) = self.steal(&w) {
+                        return Some(self.take(&mut w, wid, seg));
+                    }
+                }
+                if w.pending.is_empty() && w.active == 0 {
                     return None;
                 }
             }
             // Còn luồng khác đang tải: chờ xem đoạn của nó có bị trả lại không
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(if wid >= self.allowed.load(Ordering::Relaxed) { 200 } else { 20 })).await;
         }
+    }
+
+    fn take(&self, w: &mut Work, wid: usize, [s, e]: [u64; 2]) -> u64 {
+        self.seg_end[wid].store(e, Ordering::SeqCst);
+        self.seg_progress[wid].store(0, Ordering::Relaxed);
+        w.running[wid] = Some(s);
+        w.active += 1;
+        s
+    }
+
+    /// Lấy nửa sau phần chưa tải của đoạn đang tải dài nhất (gọi khi đang giữ khóa `work`).
+    fn steal(&self, w: &Work) -> Option<[u64; 2]> {
+        let (victim, cur, end) = w
+            .running
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let cur = (*s)? + self.seg_progress[i].load(Ordering::Relaxed);
+                Some((i, cur, self.seg_end[i].load(Ordering::SeqCst)))
+            })
+            .max_by_key(|(_, cur, end)| end.saturating_sub(*cur))?;
+        if end.saturating_sub(cur) < MIN_STEAL {
+            return None;
+        }
+        let mid = cur + (end - cur) / 2;
+        self.seg_end[victim].store(mid, Ordering::SeqCst);
+        log::debug!("Chia đôi đoạn của worker {victim}: lấy {}-{end}", mid + 1);
+        Some([mid + 1, end])
     }
 
     async fn worker(self: Arc<Self>, wid: usize) {
         let mut chunk = START_CHUNK;
         loop {
-            let Some([ss, se]) = self.next_job(chunk).await else { break };
+            let Some(ss) = self.next_job(wid, chunk).await else { break };
+            let se = self.seg_end[wid].load(Ordering::SeqCst);
             let n_urls = self.urls.lock().unwrap().len().max(1);
             let url_idx = wid % n_urls;
             let acc = if n_urls > 1 { format!("#{url_idx}") } else { "MAIN".into() };
             let tag = format!("[Acc: {acc}] [Range: {ss}-{se}] - ");
             let Some(cur_url) = self.url_at(url_idx) else {
-                self.requeue(wid, [ss, se]);
+                self.requeue(wid, ss);
                 continue;
             };
             let t0 = Instant::now();
             log::debug!("{tag}Worker {wid} bắt đầu tải Range {ss}-{se} (Size: {})", format_size((se - ss + 1) as f64));
-            let mut res = self.fetch_segment(cur_url.clone(), wid, ss, se, &tag).await;
+            let mut res = self.fetch_segment(cur_url.clone(), wid, ss, &tag).await;
             if matches!(res, Ok(false)) && !self.ctx.cancelled() {
                 log::warn!("{tag}Tải Range thất bại. Đang refresh URL...");
                 let fresh = (self.fresh)().await;
@@ -332,13 +389,13 @@ impl Shared {
                     }
                 }
                 let url = self.url_at(url_idx).unwrap_or(cur_url);
-                res = self.fetch_segment(url, wid, ss, se, &tag).await;
+                res = self.fetch_segment(url, wid, ss, &tag).await;
             }
             let ok = match res {
                 Ok(ok) => ok,
                 Err(SegError::DiskFull) => {
                     self.work.lock().unwrap().disk_full = true;
-                    self.requeue(wid, [ss, se]);
+                    self.requeue(wid, ss);
                     break;
                 }
                 Err(SegError::RangeNotSupported(e)) => {
@@ -348,20 +405,17 @@ impl Shared {
                     }
                     w.aborted = true;
                     drop(w);
-                    self.requeue(wid, [ss, se]);
+                    self.requeue(wid, ss);
                     break;
                 }
             };
             let took = t0.elapsed().as_secs_f64();
-            let bytes = se - ss + 1;
-            if ok {
-                log::debug!(
-                    "{tag}Worker {wid} hoàn tất Range {ss}-{se} trong {took:.2}s | Tốc độ: {}/s",
-                    format_size(bytes as f64 / took.max(0.001))
-                );
-            }
-            {
+            let bytes = {
                 let mut w = self.work.lock().unwrap();
+                // Đọc điểm cuối trong khóa: luồng khác có thể vừa lấy nửa sau của đoạn này
+                let [ss, se] = self.current(wid, ss);
+                let bytes = se - ss + 1;
+                w.running[wid] = None;
                 w.active -= 1;
                 self.seg_progress[wid].store(0, Ordering::Relaxed);
                 if ok {
@@ -377,6 +431,10 @@ impl Shared {
                         log::error!("Hủy tải: {} range thất bại liên tiếp, link có thể đã chết.", w.fail_streak);
                     }
                 }
+                bytes
+            };
+            if ok {
+                log::debug!("{tag}Worker {wid} xong {} trong {took:.2}s | {}/s", format_size(bytes as f64), format_size(bytes as f64 / took.max(0.001)));
             }
             chunk = if ok {
                 let speed = bytes as f64 / took.max(0.001);
@@ -402,6 +460,39 @@ impl Shared {
             return;
         }
         write_checkpoint(ckpt, total, &done_now);
+    }
+}
+
+/// Tự chỉnh số luồng: tăng từng luồng khi tốc độ còn lên rõ, dừng tăng khi hết lên,
+/// giảm khi server báo bận. Không xuống dưới số luồng người dùng cài.
+struct Tuner {
+    n: usize,
+    min: usize,
+    max: usize,
+    last_speed: f64,
+    growing: bool,
+}
+
+impl Tuner {
+    fn new(min: usize, max: usize) -> Self {
+        Tuner { n: min, min, max, last_speed: 0.0, growing: true }
+    }
+
+    fn step(&mut self, speed: f64, busy_hits: u64) -> usize {
+        if busy_hits > 0 {
+            self.n = (self.n - 1).max(self.min);
+            self.growing = false;
+        } else if self.growing && self.n < self.max {
+            if speed > self.last_speed * 1.05 {
+                self.n += 1;
+            } else {
+                // Luồng vừa thêm không làm nhanh hơn: bỏ nó và giữ nguyên từ đây
+                self.n = (self.n - 1).max(self.min);
+                self.growing = false;
+            }
+        }
+        self.last_speed = speed;
+        self.n
     }
 }
 
@@ -458,6 +549,8 @@ pub async fn multi_conn_download(
         }
     };
     ctx.set_status(&format!("DL x{} acc", urls.len()));
+    // Bắt đầu với số luồng đã cài, tự tăng tới mức này khi tốc độ còn lên
+    let max_conn = (num_conn * urls.len().max(2)).clamp(num_conn, 64);
 
     let shared = Arc::new(Shared {
         ctx: ctx.clone(),
@@ -466,13 +559,17 @@ pub async fn multi_conn_download(
         urls: Mutex::new(urls.into_iter().map(Some).collect()),
         work: Mutex::new(Work {
             pending,
+            running: vec![None; max_conn],
             completed,
             active: 0,
             fail_streak: 0,
             aborted: false,
             disk_full: false,
         }),
-        seg_progress: (0..num_conn).map(|_| AtomicU64::new(0)).collect(),
+        seg_progress: (0..max_conn).map(|_| AtomicU64::new(0)).collect(),
+        seg_end: (0..max_conn).map(|_| AtomicU64::new(0)).collect(),
+        allowed: AtomicUsize::new(num_conn),
+        busy_hits: AtomicU64::new(0),
         base_done: AtomicU64::new(base_done),
         max_fail_streak: (num_conn * 2).max(10),
         fresh,
@@ -491,6 +588,8 @@ pub async fn multi_conn_download(
         let s = shared.clone();
         tokio::spawn(async move {
             let (mut last_t, mut last_d, mut speed) = (Instant::now(), base_done, 0.0f64);
+            let mut tuner = Tuner::new(num_conn, max_conn);
+            let mut tick = 0u32;
             while !s.ctx.cancelled() {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let done = s.base_done.load(Ordering::Relaxed)
@@ -501,11 +600,21 @@ pub async fn multi_conn_download(
                     speed = if speed == 0.0 { inst } else { speed * 0.7 + inst * 0.3 };
                 }
                 (last_t, last_d) = (Instant::now(), done);
+                tick += 1;
+                if tick % TUNE_TICKS == 0 {
+                    let n = tuner.step(speed, s.busy_hits.swap(0, Ordering::Relaxed));
+                    if n != s.allowed.swap(n, Ordering::Relaxed) {
+                        log::debug!("Tự chỉnh số luồng: {n} ({}/s)", format_size(speed));
+                    }
+                }
                 if let Some(p) = s.ctx.progress.lock().unwrap().get_mut(&s.ctx.thread_id) {
                     p.done_bytes = done;
                     p.speed = speed;
                     p.percent = if file_size > 0 { (done as f64 / file_size as f64 * 100.0).min(100.0) } else { 0.0 };
                     p.eta = if speed > 0.0 { file_size.saturating_sub(done) as f64 / speed } else { 0.0 };
+                    if p.status.starts_with("DL") {
+                        p.status = format!("DL x{}conn", s.allowed.load(Ordering::Relaxed));
+                    }
                 }
                 if done >= file_size {
                     break;
@@ -514,7 +623,7 @@ pub async fn multi_conn_download(
         })
     };
 
-    let workers: Vec<_> = (0..num_conn).map(|i| tokio::spawn(shared.clone().worker(i))).collect();
+    let workers: Vec<_> = (0..max_conn).map(|i| tokio::spawn(shared.clone().worker(i))).collect();
     for w in workers {
         let _ = w.await;
     }
@@ -547,6 +656,17 @@ mod tests {
         assert_eq!(get_gaps(50, &[[0, 9], [20, 29]]), vec![[10, 19], [30, 49]]);
         assert_eq!(get_gaps(10, &[]), vec![[0, 9]]);
         assert!(get_gaps(10, &[[0, 9]]).is_empty());
+    }
+
+    #[test]
+    fn tuner_grows_while_faster_then_stops_and_backs_off_on_503() {
+        let mut t = Tuner::new(4, 8);
+        assert_eq!(t.step(10.0, 0), 5);
+        assert_eq!(t.step(20.0, 0), 6);
+        assert_eq!(t.step(20.5, 0), 5); // không nhanh hơn: bỏ luồng vừa thêm
+        assert_eq!(t.step(40.0, 0), 5); // đã dừng tăng
+        assert_eq!(t.step(40.0, 3), 4);
+        assert_eq!(t.step(40.0, 3), 4); // không dưới mức cài
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -647,6 +767,16 @@ mod tests {
         let (ok, _, data) = run(Mode::Ok, &p, 3).await;
         assert!(ok);
         assert_eq!(std::fs::read(&p).unwrap(), *data);
+    }
+
+    #[tokio::test]
+    async fn idle_workers_split_running_segments() {
+        let p = tmp("f.tmp");
+        // 5MB, đoạn đầu 4MB: 8 luồng chỉ có 2 đoạn, các luồng rảnh phải chia đôi đoạn đang chạy
+        let (ok, stats, data) = run(Mode::Ok, &p, 8).await;
+        assert!(ok);
+        assert_eq!(std::fs::read(&p).unwrap(), *data);
+        assert!(stats.requests.load(Ordering::SeqCst) > 2);
     }
 
     #[tokio::test]

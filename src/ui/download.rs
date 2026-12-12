@@ -48,7 +48,7 @@ impl DownloadState {
         self.stage == Stage::Running
     }
 
-    /// Hủy lượt tải đang chạy (file tạm được giữ để lần sau tải tiếp).
+    /// Hủy lượt tải đang chạy.
     pub fn cancel_all(&mut self) {
         if let Some(d) = &self.downloader {
             if self.stage == Stage::Running && !d.cancelled() {
@@ -334,7 +334,8 @@ impl App {
                 let a = pool::get_pool().all_apis();
                 if a.is_empty() { vec![main_api] } else { a }
             };
-            let sem = Arc::new(tokio::sync::Semaphore::new(config::get().max_workers.max(1) as usize));
+            // +1: một file chuẩn bị sẵn (chép lên cloud, lấy link) trong lúc các file khác đang tải
+            let sem = Arc::new(tokio::sync::Semaphore::new(config::get().max_workers.max(1) as usize + 1));
             let tasks: Vec<_> = files
                 .into_iter()
                 .enumerate()

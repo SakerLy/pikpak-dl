@@ -1,74 +1,76 @@
 # pikpak-dl
 
-> **Beta** — `0.1.0-beta.1`. Bản viết lại bằng Rust của [PikPakDownloader](https://github.com/SakerLy/PikPakDownloader), giao diện toàn màn hình trong terminal.
+**English** | [Tiếng Việt](README.vi.md)
 
-Tải file và thư mục từ link chia sẻ PikPak, mỗi file chia nhiều luồng, nhiều tài khoản chạy song song để cộng dồn tốc độ.
+> **Beta** — `0.1.0-beta.1`. A Rust rewrite of [PikPakDownloader](https://github.com/SakerLy/PikPakDownloader) with a full-screen terminal UI.
 
-## Tính năng
+Download files and folders from PikPak share links. Each file is split across many connections, and several accounts run in parallel to add up their speed.
 
-- **Giao diện TUI toàn màn hình**: menu bên trái, bảng tiến độ trực tiếp, điều khiển hoàn toàn bằng bàn phím.
-- **Nhiều link một lần**: dán nhiều link (cách nhau bằng dấu cách, dấu phẩy hoặc xuống dòng). Link có mật khẩu cũng tải được.
-- **Chọn file trước khi tải**: tick từng file hoặc chọn tất cả, có hiện tổng dung lượng.
-- **Tải nhiều luồng, tải tiếp được**: mỗi file chia thành nhiều đoạn tải song song. Bị ngắt giữa chừng thì lần sau tải tiếp từ chỗ dừng (file `.ckpt`).
-- **Nhiều tài khoản**: thêm tài khoản phụ, mỗi tài khoản cộng thêm khoảng 11 MB/s. Tài khoản hỏng được báo rõ cách sửa.
-- **Tự dọn file tạm**: file chép về cloud để lấy link tải được xóa sau khi xong. File còn sót từ lần chạy trước bị lỗi được dọn khi khởi động.
-- **Proxy**: HTTP, HTTPS, SOCKS5. Có thể dán nguyên chuỗi proxy và kiểm tra ngay trong app.
-- **Một file `.exe` duy nhất**: không cần cài Python hay thư viện nào.
-- **Song ngữ** Tiếng Việt / English.
+## Features
 
-## Cài đặt
+- **Full-screen TUI**: sidebar menu, live progress table, fully keyboard-driven.
+- **Many links at once**: paste several links (separated by spaces, commas or new lines). Password-protected links work too.
+- **Pick files before downloading**: tick single files or select all, with the total size shown.
+- **Multi-connection, resumable downloads**: each file is split into ranges downloaded in parallel. The connection count grows while speed keeps rising and drops when the server reports it is busy. Idle connections take over half of a slow connection's range, so the end of a file does not slow down. If the app is closed or the power goes out, the next run resumes where it stopped (`.ckpt` file).
+- **Multiple accounts**: add extra accounts; each adds about 11 MB/s. Files of 200 MB or more are downloaded from up to 8 accounts at once. The next file is prepared while the current ones download. Broken accounts are reported with how to fix them.
+- **Cleans up after itself**: files copied to your cloud to get a download link are deleted when done. Leftovers from a failed earlier run are removed at startup.
+- **Proxy**: HTTP, HTTPS, SOCKS5. Paste a full proxy string and test it inside the app.
+- **Single `.exe`**: no Python or libraries to install.
+- **Bilingual**: English / Tiếng Việt.
 
-Tải `PikPakDownloader.exe` ở trang [Releases](https://github.com/SakerLy/pikpak-dl/releases), đặt vào một thư mục riêng rồi chạy.
-`config.json`, `logs/`, `.cache/` và thư mục tải mặc định được tạo ngay cạnh file `.exe`.
+## Install
 
-Đang dùng bản Python? Chép file `.exe` vào cạnh `config.json` cũ là dùng tiếp được tài khoản và cài đặt cũ.
+Download `PikPakDownloader.exe` from [Releases](https://github.com/SakerLy/pikpak-dl/releases), put it in its own folder and run it.
+`config.json`, `logs/`, `.cache/` and the default download folder are created next to the `.exe`.
 
-## Sử dụng
+Coming from the Python version? Put the `.exe` next to your old `config.json` to keep your accounts and settings.
 
-| Màn hình | Phím |
+## Usage
+
+| Screen | Keys |
 |---|---|
-| Menu bên trái | `↑` `↓` hoặc `1`–`5` để chọn, `Enter` để vào, `Q` để thoát |
-| **Tải xuống** | Dán link, `Tab` chuyển ô, `Enter` để phân tích |
-| Chọn file | `Space` tick/bỏ tick, `A` chọn tất cả, `Enter` bắt đầu tải |
-| Đang tải | `Q` hoặc `Esc` để hủy (file dở được giữ lại để tải tiếp) |
-| Kết quả | `R` tải lại các file lỗi, `Enter` tải link mới |
-| **Tài khoản** | `Enter` đăng nhập, `A` thêm tài khoản phụ, `D` xóa, `T` kiểm tra |
-| **Cài đặt** | `Enter` sửa, `←` `→` đổi nhanh. Mọi thay đổi được lưu ngay |
-| **Cache & Log** | `C` xóa cache, `O` mở thư mục log |
+| Sidebar | `↑` `↓` or `1`–`5` to choose, `Enter` to open, `Q` to quit |
+| **Download** | Paste links, `Tab` to switch fields, `Enter` to analyze |
+| Pick files | `Space` toggle, `A` select all, `Enter` start |
+| Downloading | `Q` or `Esc` to cancel |
+| Result | `R` retry failed files, `Enter` new download |
+| **Accounts** | `Enter` log in, `A` add extra account, `D` remove, `T` test |
+| **Settings** | `Enter` edit, `←` `→` quick change. Changes are saved at once |
+| **Cache & Logs** | `C` clear cache, `O` open log folder |
 
-`Esc` luôn quay về menu, `Ctrl+C` thoát.
+`Esc` always goes back to the sidebar, `Ctrl+C` quits.
 
-Lần đầu dùng: vào **Tài khoản**, chọn dòng `MAIN` và đăng nhập. Muốn nhanh hơn thì thêm tài khoản phụ.
+First run: open **Accounts**, select the `MAIN` row and log in. Add extra accounts for more speed.
 
-### Cài đặt chính
+### Main settings
 
-| Mục | Mặc định | Ý nghĩa |
+| Setting | Default | Meaning |
 |---|---|---|
-| Luồng mỗi file | 8 | Số kết nối cho một file (1–64) |
-| File cùng lúc | 3 | Số file tải song song (1–32) |
-| Timeout | 30s | Thời gian chờ mỗi request |
-| Premium Transfer Mode | Tắt | Tắt: chỉ chép video/zip/rar/iso lên cloud trước khi tải. Bật: chép mọi loại file |
+| Threads per file | 8 | Starting connection count per file (1–64) |
+| Concurrent files | 3 | Files downloaded in parallel (1–32) |
+| Timeout | 30s | Timeout per request |
+| Premium Transfer Mode | Off | Off: only video/zip/rar/iso are copied to the cloud before downloading. On: every file type is |
 
-## Build từ mã nguồn
+## Build from source
 
-Cần [Rust](https://rustup.rs) 1.80 trở lên.
+Needs [Rust](https://rustup.rs) 1.80 or newer.
 
 ```powershell
 cargo build --release
 ```
 
-File chạy nằm ở `target/release/PikPakDownloader.exe`.
+The binary is `target/release/PikPakDownloader.exe`.
 
 ```powershell
 cargo test
 ```
 
-## Khác với bản Python
+## Differences from the Python version
 
-- Giao diện TUI toàn màn hình thay cho menu gõ số.
-- Không tự cập nhật mã nguồn. Khi có bản mới, app hỏi để mở trang Releases. Bản beta cũng nhận được thông báo khi có beta mới.
-- Proxy loại `https` có kiểm tra chứng chỉ của proxy.
+- Full-screen TUI instead of a numbered menu.
+- No self-updating source code. When a new version is out, the app offers to open the Releases page. Beta builds are also told about newer betas.
+- `https` proxies have their certificate checked.
 
-## Giấy phép
+## License
 
 [GPL-3.0](LICENSE)
